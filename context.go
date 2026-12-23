@@ -21,7 +21,7 @@ func (k *ContextKey) String() string {
 
 // LoggerKey is the default context key under which the enriched per-request
 // [*slog.Logger] is stored. Use [GetLogger] to retrieve it from handlers or
-// downstream adapters (such as pgxslog's Config.LoggerFromContext).
+// downstream adapters (such as pgxslog.WithLoggerFromContext).
 var LoggerKey = &ContextKey{
 	name: reflect.TypeFor[ContextKey]().PkgPath() + "Logger",
 }
