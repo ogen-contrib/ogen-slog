@@ -13,7 +13,7 @@
 
 - **Two coordinated layers (`Wrap` + `Middleware`):** Resolves `operation.{id, group, route}` before ogen decodes parameters or calls `Handler.NewError`, while emitting **one** unified access log record per request.
 - **Privacy-first defaults:** Logs `operation.route` (`/v1/items/{item_id}`) instead of raw URLs, queries, headers, or bodies; sensitive fields are strictly opt-in with automatic header redaction and body size caps.
-- **Seamless context logger sharing:** Stores the pre-enriched `*slog.Logger` under `ogenslog.LoggerKey`, ready for handlers and downstream adapters such as [`pgxslog.Logger{ContextKey: ogenslog.LoggerKey}`](https://github.com/pgx-contrib/pgxslog).
+- **Seamless context logger sharing:** Stores the pre-enriched `*slog.Logger` in context (`ogenslog.GetLogger`), ready for handlers and downstream adapters such as [`pgxslog`](https://github.com/pgx-contrib/pgxslog) via `Config.LoggerFromContext`.
 - **Logging-only panic coordination:** Works whether external panic recovery (e.g. RFC 9457 Problem handlers) is mounted inside `Wrap` via `ogenslog.RecordPanic` or outside `Wrap`, while respecting `http.ErrAbortHandler`.
 - **Minimal runtime dependencies:** Only `github.com/ogen-go/ogen` and `go.opentelemetry.io/otel/trace` (uses Go 1.27's standard library `uuid.NewV7()`).
 
@@ -55,9 +55,15 @@ Inside any operation handler, `Handler.NewError`, or database call, retrieve the
 ogenslog.GetLogger(ctx).InfoContext(ctx, "item created")
 ogenslog.AddAttrs(ctx, slog.String("tenant_id", tenantID))
 
-// With pgxslog:
+// With pgxslog (nests SQL fields under "db" while keeping request_id,
+// tracing, and operation at top level):
+cfg := pgxslog.DefaultConfig()
+cfg.LoggerFromContext = func(ctx context.Context) *slog.Logger {
+    return ogenslog.GetLogger(ctx).WithGroup("db")
+}
+
 poolConfig.ConnConfig.Tracer = &tracelog.TraceLog{
-    Logger:   &pgxslog.Logger{ContextKey: ogenslog.LoggerKey},
+    Logger:   pgxslog.NewWithConfig(slog.Default(), cfg),
     LogLevel: tracelog.LogLevelInfo,
 }
 ```
