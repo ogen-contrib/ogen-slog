@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"uuid"
@@ -39,6 +40,7 @@ var defaultRedactedHeaders = []string{
 type Option func(*config)
 
 type config struct {
+	finder             func(r *http.Request) RouteInfo
 	logger             *slog.Logger
 	contextKey         any
 	withRequestID      bool
@@ -251,6 +253,40 @@ func (c *config) formatHeaders(h http.Header) slog.Attr {
 	return slog.Attr{
 		Key:   "headers",
 		Value: slog.GroupValue(attrs...),
+	}
+}
+
+// WithFinder configures an ogen route [Finder] (such as a generated *Server) so
+// [WrapHandler] resolves OpenAPI routes up front via FindPath before invoking
+// inner HTTP middlewares. Passing a nil finder is a safe no-op.
+func WithFinder[R Route](finder Finder[R]) Option {
+	if isNilFinder(finder) {
+		return nil
+	}
+	return func(c *config) {
+		c.finder = func(r *http.Request) RouteInfo {
+			if r == nil || r.URL == nil {
+				return RouteInfo{}
+			}
+			matched, ok := finder.FindPath(r.Method, r.URL)
+			if !ok {
+				return RouteInfo{}
+			}
+			return extractRouteInfo(matched)
+		}
+	}
+}
+
+func isNilFinder[R Route](finder Finder[R]) bool {
+	if finder == nil {
+		return true
+	}
+	v := reflect.ValueOf(finder)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
 	}
 }
 

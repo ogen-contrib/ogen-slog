@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -181,16 +182,26 @@ func (r minimalRoute) OperationID() string { return r.operationID }
 func (r minimalRoute) PathPattern() string { return r.pathPattern }
 
 type stubRouter[R ogenslog.Route] struct {
-	findFn  func(method string, u *url.URL) (R, bool)
-	handler http.Handler
+	findFn    func(method string, u *url.URL) (R, bool)
+	findCalls atomic.Int64
+	handler   http.Handler
 }
 
 func (s *stubRouter[R]) FindPath(method string, u *url.URL) (R, bool) {
+	s.findCalls.Add(1)
 	if s.findFn == nil {
 		var zero R
 		return zero, false
 	}
 	return s.findFn(method, u)
+}
+
+func (s *stubRouter[R]) FindCalls() int64 {
+	return s.findCalls.Load()
+}
+
+func (s *stubRouter[R]) ResetFindCalls() {
+	s.findCalls.Store(0)
 }
 
 func (s *stubRouter[R]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
