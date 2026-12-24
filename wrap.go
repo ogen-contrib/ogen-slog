@@ -23,37 +23,38 @@ type Route interface {
 	PathPattern() string
 }
 
+// Finder resolves an HTTP method and URL against ogen-generated OpenAPI routes.
+type Finder[R Route] interface {
+	FindPath(method string, u *url.URL) (R, bool)
+}
+
 // Router matches every ogen-generated *Server without reflection.
 type Router[R Route] interface {
 	http.Handler
-	FindPath(method string, u *url.URL) (R, bool)
+	Finder[R]
 }
 
 // Wrap wraps an ogen-generated *Server (or any [Router]) in an HTTP logging
 // middleware that resolves OpenAPI routes up front via FindPath, enriches the
 // per-request [*slog.Logger] in r.Context(), and emits one structured access
-// log record per request.
+// log record per request. It is equivalent to calling [WrapHandler] with
+// [WithFinder](server) prepended to opts.
 func Wrap[R Route](server Router[R], opts ...Option) http.Handler {
-	cfg := newConfig(opts...)
-	return wrapHTTP(server, cfg, func(r *http.Request) RouteInfo {
-		if r.URL == nil {
-			return RouteInfo{}
-		}
-		matched, ok := server.FindPath(r.Method, r.URL)
-		if !ok {
-			return RouteInfo{}
-		}
-		return extractRouteInfo(matched)
-	})
+	allOpts := make([]Option, 0, len(opts)+1)
+	allOpts = append(allOpts, WithFinder(server))
+	allOpts = append(allOpts, opts...)
+	return WrapHandler(server, allOpts...)
 }
 
-// WrapHandler wraps a standard [http.Handler] that does not expose FindPath
-// (for example, WebhookServer.Handler(name), OpenAPI documentation endpoints,
-// or health checks) with the same request ID, tracing, context logger, panic
-// coordination, and structured access logging as [Wrap].
+// WrapHandler wraps an [http.Handler] with the same request ID, tracing,
+// context logger, panic coordination, and structured access logging as [Wrap].
+// Pair with [WithFinder] when wrapping middleware chains around an ogen
+// *Server, or use without [WithFinder] for standalone handlers such as
+// WebhookServer.Handler(name), OpenAPI documentation endpoints, or health
+// checks.
 func WrapHandler(next http.Handler, opts ...Option) http.Handler {
 	cfg := newConfig(opts...)
-	return wrapHTTP(next, cfg, nil)
+	return wrapHTTP(next, cfg)
 }
 
 func extractRouteInfo[R Route](r R) RouteInfo {
@@ -73,17 +74,13 @@ func extractRouteInfo[R Route](r R) RouteInfo {
 	return info
 }
 
-func wrapHTTP(
-	next http.Handler,
-	cfg *config,
-	resolveRoute func(r *http.Request) RouteInfo,
-) http.Handler {
+func wrapHTTP(next http.Handler, cfg *config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 
 		var route RouteInfo
-		if resolveRoute != nil {
-			route = resolveRoute(r)
+		if cfg.finder != nil {
+			route = cfg.finder(r)
 		}
 
 		var reqID string

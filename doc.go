@@ -6,12 +6,14 @@
 // pre-middleware request context to Handler.NewError—ogenslog provides two
 // coordinated layers that share a per-request context slot:
 //
-//  1. [Wrap] (and [WrapHandler] for non-FindPath handlers such as webhooks,
-//     documentation, or health endpoints) wraps the outer [net/http.Handler],
-//     resolves OpenAPI operations up front via the generated FindPath method,
-//     injects a pre-enriched [*slog.Logger] into the request context under
-//     [LoggerKey] (or a custom key configured via [WithContextKey]), and emits
-//     a single structured HTTP access log record per request.
+//  1. [Wrap] (and [WrapHandler], optionally paired with [WithFinder] when
+//     wrapping middleware chains around an ogen *Server, or without it for
+//     non-FindPath handlers such as webhooks, documentation, or health
+//     endpoints) wraps the outer [net/http.Handler], resolves OpenAPI
+//     operations up front via the generated FindPath method, injects a
+//     pre-enriched [*slog.Logger] into the request context under [LoggerKey]
+//     (or a custom key configured via [WithContextKey]), and emits a single
+//     structured HTTP access log record per request.
 //  2. [Middleware] plugs into ogen's WithMiddleware option to attach opt-in
 //     decoded parameters ([WithParams]), typed request bodies
 //     ([WithTypedBody]), typed responses ([WithTypedResponse]), and raw handler

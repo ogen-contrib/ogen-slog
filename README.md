@@ -46,6 +46,18 @@ httpHandler := ogenslog.Wrap(
 
 For non-`FindPath` handlers such as `WebhookServer.Handler(name)`, OpenAPI documentation endpoints, or standalone probes, use `ogenslog.WrapHandler(next, opts...)`.
 
+### Composing `WrapHandler` with `WithFinder`
+
+When wrapping inner HTTP middlewares (such as `ogen-recover`) around an ogen `*Server`, pass `ogenslog.WithFinder(server)` to `ogenslog.WrapHandler` so `r.Context()` carries `request_id`, `GetLogger`, and `operation.{id, group, route}` inside those inner middlewares while keeping route resolution to a single `FindPath` call:
+
+```go
+handler := ogenrecover.Wrap(server, ...)
+handler = ogenslog.WrapHandler(handler, ogenslog.WithFinder(server))
+handler = ogenotel.WrapHandler(handler, ogenotel.WithFinder(server))
+```
+
+`ogenslog.Wrap(server, opts...)` is equivalent to calling `ogenslog.WrapHandler(server, append([]ogenslog.Option{ogenslog.WithFinder(server)}, opts...)...)`.
+
 ### Sharing the per-request logger with handlers & `pgxslog`
 
 Inside any operation handler, `Handler.NewError`, or database call, retrieve the pre-enriched `*slog.Logger` (already carrying `request_id`, `tracing`, and `operation`):
@@ -82,7 +94,7 @@ Use `ogenslog.WithPanic(true)` and `ogenslog.WithStack(true)` to opt into loggin
 | --- | --- | --- |
 | `request_id` | Enabled (`X-Request-ID` / UUIDv7) | `WithRequestID(bool)`, `WithRequestIDHeader(string)`, `WithRequestIDGenerator(fn)` |
 | `tracing.{trace_id, span_id}` | Enabled (when valid OTel span present) | `WithTraceID(bool)`, `WithSpanID(bool)` |
-| `operation.{id, group, route}` | Enabled (when matched) | Automatic via `FindPath` / `Middleware` |
+| `operation.{id, group, route}` | Enabled (when matched) | Automatic via `Wrap` / `WithFinder(finder)` / `Middleware` |
 | `request.{method, length}` | Enabled | Automatic |
 | `response.{status, length, latency}` | Enabled | Automatic (`slog.Duration` latency) |
 | `error` | Enabled (when recorded) | Automatic via `Middleware` or `RecordError(ctx, err)` |

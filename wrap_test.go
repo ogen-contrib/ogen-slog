@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ogen-go/ogen/middleware"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"go.opentelemetry.io/otel/trace"
@@ -584,6 +585,221 @@ var _ = Describe("Wrap & WrapHandler", func() {
 			// Unfiltered request logs normally
 			wrapped.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/items", nil))
 			Expect(capture.Entries()).To(HaveLen(1))
+		})
+	})
+
+	Describe("WrapHandler composition & WithFinder", func() {
+		It("enriches r.Context() for inner middlewares (including panic recovery) and calls FindPath once", func() {
+			traceID, err := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
+			Expect(err).NotTo(HaveOccurred())
+			spanID, err := trace.SpanIDFromHex("00f067aa0ba902b7")
+			Expect(err).NotTo(HaveOccurred())
+			spanCtx := trace.NewSpanContext(trace.SpanContextConfig{
+				TraceID:    traceID,
+				SpanID:     spanID,
+				TraceFlags: trace.FlagsSampled,
+			})
+
+			mw := ogenslog.Middleware()
+			router := &stubRouter[fullRoute]{
+				findFn: func(method string, u *url.URL) (fullRoute, bool) {
+					if method == http.MethodPost && u.Path == "/v1/orders" {
+						return fullRoute{
+							name:           "CreateOrder",
+							operationID:    "Orders_create",
+							operationGroup: "Orders",
+							pathPattern:    "/v1/orders",
+						}, true
+					}
+					return fullRoute{}, false
+				},
+				handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Query().Get("bad") == "1" {
+						// Decode error happens before ogen Middleware runs.
+						ogenslog.RecordError(r.Context(), errors.New("invalid payload"))
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					req := middleware.Request{
+						Context:       r.Context(),
+						OperationName: "CreateOrder",
+						OperationID:   "Orders_create",
+						Raw:           r,
+					}
+					_, _ = mw(req, func(req middleware.Request) (middleware.Response, error) {
+						if r.URL.Query().Get("panic") == "1" {
+							panic("handler-explosion")
+						}
+						ogenslog.GetLogger(req.Context).InfoContext(req.Context, "order created")
+						return middleware.Response{}, nil
+					})
+					w.WriteHeader(http.StatusCreated)
+				}),
+			}
+
+			var recoverySawReqID string
+			recoverMW := func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					defer func() {
+						if rec := recover(); rec != nil {
+							recoverySawReqID = ogenslog.GetRequestID(r.Context())
+							ogenslog.GetLogger(r.Context()).ErrorContext(r.Context(), "panic recovered")
+							ogenslog.RecordPanic(r.Context(), rec, nil)
+							w.WriteHeader(http.StatusInternalServerError)
+						}
+					}()
+					next.ServeHTTP(w, r)
+				})
+			}
+
+			wrapped := ogenslog.WrapHandler(
+				recoverMW(router),
+				ogenslog.WithFinder(router),
+				ogenslog.WithRequestIDGenerator(func() string { return "req-finder-1" }),
+			)
+
+			// 1. Normal request with inner ogenslog.Middleware(): FindPath called once, zero duplicate keys
+			req := httptest.NewRequest(http.MethodPost, "/v1/orders", nil)
+			req = req.WithContext(trace.ContextWithSpanContext(req.Context(), spanCtx))
+			rec := httptest.NewRecorder()
+			wrapped.ServeHTTP(rec, req)
+
+			Expect(rec.Code).To(Equal(http.StatusCreated))
+			Expect(router.FindCalls()).To(Equal(int64(1)))
+
+			entries := capture.Entries()
+			Expect(entries).To(HaveLen(2))
+			for _, e := range entries {
+				Expect(e["request_id"]).To(Equal("req-finder-1"))
+				Expect(mapGroup(e, "tracing")).To(Equal(map[string]any{
+					"trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+					"span_id":  "00f067aa0ba902b7",
+				}))
+				Expect(mapGroup(e, "operation")).To(Equal(map[string]any{
+					"id":    "Orders_create",
+					"group": "Orders",
+					"route": "/v1/orders",
+				}))
+			}
+
+			// 2. Decode/client error before Middleware still carries operation metadata
+			capture.Reset()
+			router.ResetFindCalls()
+			recBad := httptest.NewRecorder()
+			wrapped.ServeHTTP(recBad, httptest.NewRequest(http.MethodPost, "/v1/orders?bad=1", nil))
+
+			Expect(recBad.Code).To(Equal(http.StatusBadRequest))
+			Expect(router.FindCalls()).To(Equal(int64(1)))
+			entries = capture.Entries()
+			Expect(entries).To(HaveLen(1))
+			Expect(entries[0]["error"]).To(Equal("invalid payload"))
+			Expect(mapGroup(entries[0], "operation")).To(Equal(map[string]any{
+				"id":    "Orders_create",
+				"group": "Orders",
+				"route": "/v1/orders",
+			}))
+
+			// 3. Panic recovered by inner middleware sees request_id, enriched logger, and operation
+			capture.Reset()
+			router.ResetFindCalls()
+			recPanic := httptest.NewRecorder()
+			panicReq := httptest.NewRequest(http.MethodPost, "/v1/orders?panic=1", nil)
+			panicReq = panicReq.WithContext(trace.ContextWithSpanContext(panicReq.Context(), spanCtx))
+			wrapped.ServeHTTP(recPanic, panicReq)
+
+			Expect(recPanic.Code).To(Equal(http.StatusInternalServerError))
+			Expect(router.FindCalls()).To(Equal(int64(1)))
+			Expect(recoverySawReqID).To(Equal("req-finder-1"))
+
+			entries = capture.Entries()
+			Expect(entries).To(HaveLen(2))
+			Expect(entries[0]["msg"]).To(Equal("panic recovered"))
+			Expect(entries[1]["msg"]).To(Equal("Incoming request panicked"))
+			Expect(entries[1]["panic_type"]).To(Equal("string"))
+			for _, e := range entries {
+				Expect(e["request_id"]).To(Equal("req-finder-1"))
+				Expect(mapGroup(e, "tracing")).To(Equal(map[string]any{
+					"trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+					"span_id":  "00f067aa0ba902b7",
+				}))
+				Expect(mapGroup(e, "operation")).To(Equal(map[string]any{
+					"id":    "Orders_create",
+					"group": "Orders",
+					"route": "/v1/orders",
+				}))
+			}
+		})
+
+		It("applies route-based ignore filters in WrapHandler when WithFinder is set", func() {
+			routes := map[string]fullRoute{
+				"/healthz": {name: "Health", operationID: "Health_check", operationGroup: "Ops", pathPattern: "/healthz"},
+				"/metrics": {name: "Metrics", operationID: "Metrics_get", operationGroup: "Telemetry", pathPattern: "/metrics"},
+				"/readyz":  {name: "Ready", operationGroup: "Probes", pathPattern: "/readyz"},
+				"/orders":  {name: "ListOrders", operationID: "Orders_list", operationGroup: "Orders", pathPattern: "/orders"},
+			}
+			router := &stubRouter[fullRoute]{
+				findFn: func(_ string, u *url.URL) (fullRoute, bool) {
+					r, ok := routes[u.Path]
+					return r, ok
+				},
+				handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusOK)
+				}),
+			}
+
+			wrapped := ogenslog.WrapHandler(
+				router,
+				ogenslog.WithFinder(router),
+				ogenslog.IgnoreOperationID("Health_check"),
+				ogenslog.IgnoreOperationGroup("Telemetry"),
+				ogenslog.IgnorePathPattern("/readyz"),
+			)
+
+			wrapped.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", nil))
+			wrapped.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			wrapped.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			Expect(capture.Entries()).To(BeEmpty())
+
+			wrapped.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/orders", nil))
+			Expect(capture.Entries()).To(HaveLen(1))
+			Expect(mapGroup(capture.Entries()[0], "operation")).To(Equal(map[string]any{
+				"id":    "Orders_list",
+				"group": "Orders",
+				"route": "/orders",
+			}))
+		})
+
+		It("treats untyped nil finders, typed nil finders, and nil Request.URL safely as no-ops", func() {
+			var nilRouter *stubRouter[minimalRoute]
+			base := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			})
+
+			// Untyped nil finder
+			ogenslog.WrapHandler(base, ogenslog.WithFinder[minimalRoute](nil)).
+				ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/untyped-nil", nil))
+			entries := capture.Entries()
+			Expect(entries).To(HaveLen(1))
+			Expect(entries[0]).NotTo(HaveKey("operation"))
+
+			// Typed-nil pointer finder
+			capture.Reset()
+			ogenslog.WrapHandler(base, ogenslog.WithFinder(nilRouter)).
+				ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/typed-nil", nil))
+			entries = capture.Entries()
+			Expect(entries).To(HaveLen(1))
+			Expect(entries[0]).NotTo(HaveKey("operation"))
+
+			// Defensive nil r.URL check with Finder configured
+			capture.Reset()
+			router := &stubRouter[minimalRoute]{handler: base}
+			nilURLReq := &http.Request{Method: http.MethodGet, Header: make(http.Header)}
+			ogenslog.WrapHandler(router, ogenslog.WithFinder(router)).
+				ServeHTTP(httptest.NewRecorder(), nilURLReq)
+			Expect(router.FindCalls()).To(Equal(int64(0)))
+			entries = capture.Entries()
+			Expect(entries).To(HaveLen(1))
+			Expect(entries[0]).NotTo(HaveKey("operation"))
 		})
 	})
 })

@@ -112,3 +112,36 @@ func ExampleRecordPanic() {
 	// Output:
 	// level=ERROR msg="Incoming request panicked" request.method=GET request.length=0 response.status=500 response.length=0 panic_type=string
 }
+
+func ExampleWithFinder() {
+	logger := deterministicLogger()
+	srv := &exampleServer{
+		mw: ogenslog.Middleware(),
+	}
+
+	recoverMiddleware := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					ogenslog.RecordPanic(r.Context(), recovered, debug.Stack())
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}()
+			next.ServeHTTP(w, r)
+		})
+	}
+
+	handler := ogenslog.WrapHandler(
+		recoverMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+			panic("unexpected nil pointer")
+		})),
+		ogenslog.WithFinder(srv),
+		ogenslog.WithLogger(logger),
+		ogenslog.WithRequestIDGenerator(func() string { return "req-002" }),
+	)
+
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/v1/items/42", nil))
+
+	// Output:
+	// level=ERROR msg="Incoming request panicked" request_id=req-002 operation.id=Items_get operation.group=Items operation.route=/v1/items/{item_id} request.method=GET request.length=0 response.status=500 response.length=0 panic_type=string
+}
